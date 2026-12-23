@@ -1,3 +1,5 @@
+import { faceKeypoints } from './openPoseFace';
+import { poseProblem, sceneProblem } from './sceneValidation';
 import * as THREE from 'three';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import { warpNDCToFisheye } from '../shaders/fisheyeShader';
@@ -26,14 +28,34 @@ export function downloadJSON(data: unknown, filename: string): void {
 }
 
 /**
- * Exports a posed character (without editor gizmos/handles) to binary GLB.
+ * Exports a posed character (without editor gizmos/handles) to binary GLB, placed as in
+ * the scene. Held props are children of the hand bones; loose ones are passed in.
  */
 export async function exportCharacterToGLB(
   runtime: CharacterRuntime,
+  looseProps: THREE.Object3D[],
+  propMaterials: Map<THREE.Mesh, THREE.Material | THREE.Material[]>,
   filename = 'character_pose.glb'
 ): Promise<void> {
   const exporter = new GLTFExporter();
-  const result = await exporter.parseAsync(runtime.modelRoot, { binary: true });
+  // View modes swap materials and hide meshes; export what the model really is.
+  const originals = new Map([...runtime.originalMaterials, ...propMaterials]);
+  const meshes = [...runtime.meshes, ...propMaterials.keys()];
+  const shown = meshes.map((mesh) => ({ mesh, material: mesh.material, visible: mesh.visible }));
+  for (const mesh of meshes) {
+    mesh.material = originals.get(mesh) ?? mesh.material;
+    mesh.visible = true;
+  }
+  let result: ArrayBuffer | object;
+  try {
+    // The exporter reads materials between awaits, so restore only once it has finished.
+    result = await exporter.parseAsync([runtime.rootGroup, ...looseProps], { binary: true });
+  } finally {
+    for (const { mesh, material, visible } of shown) {
+      mesh.material = material;
+      mesh.visible = visible;
+    }
+  }
   const blob = new Blob([result as ArrayBuffer], { type: 'model/gltf-binary' });
   downloadBlob(blob, filename);
 }
@@ -123,7 +145,6 @@ export function renderOpenPoseCanvas(
     if (!rt.rootGroup.visible) continue;
     rt.rootGroup.updateMatrixWorld(true);
 
-    const head = boneWorld(rt, 'Head');
     const neck = boneWorld(rt, 'Neck');
     const rSh = boneWorld(rt, 'RightArm') ?? boneWorld(rt, 'RightShoulder');
     const rEl = boneWorld(rt, 'RightForeArm');
@@ -138,22 +159,10 @@ export function renderOpenPoseCanvas(
     const lKn = boneWorld(rt, 'LeftLeg');
     const lAn = boneWorld(rt, 'LeftFoot');
 
-    // Derive Nose, Eyes, Ears from Head orientation
-    const headBone = rt.slotBones.get('Head');
-    const headQuat = new THREE.Quaternion();
-    headBone?.getWorldQuaternion(headQuat);
-
-    const offsetFromHead = (x: number, y: number, z: number) =>
-      head ? head.clone().add(new THREE.Vector3(x, y, z).applyQuaternion(headQuat)) : null;
-
-    const nose = offsetFromHead(0, 0.08, 0.095);
-    const rEye = offsetFromHead(-0.032, 0.11, 0.08);
-    const lEye = offsetFromHead(0.032, 0.11, 0.08);
-    const rEar = offsetFromHead(-0.075, 0.09, 0.0);
-    const lEar = offsetFromHead(0.075, 0.09, 0.0);
+    const face = faceKeypoints(rt);
 
     const worldKeypoints: (THREE.Vector3 | null)[] = [
-      nose, // 0 Nose
+      face?.nose ?? null, // 0 Nose
       neck, // 1 Neck
       rSh,  // 2 RShoulder
       rEl,  // 3 RElbow
@@ -167,10 +176,10 @@ export function renderOpenPoseCanvas(
       lHip, // 11 LHip
       lKn,  // 12 LKnee
       lAn,  // 13 LAnkle
-      rEye, // 14 REye
-      lEye, // 15 LEye
-      rEar, // 16 REar
-      lEar, // 17 LEar
+      face?.rEye ?? null, // 14 REye
+      face?.lEye ?? null, // 15 LEye
+      face?.rEar ?? null, // 16 REar
+      face?.lEar ?? null, // 17 LEar
     ];
 
     const pts2d = worldKeypoints.map((kp) => (kp ? projectPoint(kp) : null));
@@ -207,20 +216,43 @@ export function renderOpenPoseCanvas(
 
 export const AUTOSAVE_STORAGE_KEY = 'figurestudio_autosave_v1';
 
-export function saveProjectToLocalStorage(project: SceneProjectJSONV1): void {
+/** Returns false when the browser refused the write (storage full or blocked). */
+export function saveProjectToLocalStorage(project: SceneProjectJSONV1): boolean {
   try {
     localStorage.setItem(AUTOSAVE_STORAGE_KEY, JSON.stringify(project));
+    return true;
   } catch {
-    // Ignore quota errors
+    return false;
   }
 }
 
+export const AUTOSAVE_BACKUP_KEY = `${AUTOSAVE_STORAGE_KEY}_backup`;
+
+export function readRawAutosave(): string | null {
+  try {
+    return localStorage.getItem(AUTOSAVE_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+/** Keeps a copy of an autosave that could not be restored. */
+export function backupAutosave(raw: string): boolean {
+  try {
+    localStorage.setItem(AUTOSAVE_BACKUP_KEY, raw);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Null when there is no autosave or it is not a valid scene. */
 export function loadProjectFromLocalStorage(): SceneProjectJSONV1 | null {
   try {
-    const raw = localStorage.getItem(AUTOSAVE_STORAGE_KEY);
+    const raw = readRawAutosave();
     if (!raw) return null;
     const parsed = JSON.parse(raw) as SceneProjectJSONV1;
-    if (parsed?.schema === 'figurestudio.scene' && parsed.version === 1) {
+    if (validateSceneJSON(parsed)) {
       return {
         ...parsed,
         anatomicalLimits: parsed.anatomicalLimits ?? false,
@@ -234,13 +266,11 @@ export function loadProjectFromLocalStorage(): SceneProjectJSONV1 | null {
 }
 
 export function validatePoseJSON(data: unknown): data is PoseJSONV1 {
-  const p = data as PoseJSONV1;
-  return Boolean(p && p.schema === 'figurestudio.pose' && p.version === 1 && p.bones);
+  return poseProblem(data) === null;
 }
 
 export function validateSceneJSON(data: unknown): data is SceneProjectJSONV1 {
-  const s = data as SceneProjectJSONV1;
-  return Boolean(s && s.schema === 'figurestudio.scene' && s.version === 1 && Array.isArray(s.characters));
+  return sceneProblem(data) === null;
 }
 
 export function buildSceneProjectJSON(params: {

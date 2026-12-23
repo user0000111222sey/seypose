@@ -48,7 +48,6 @@ export const ContextToolbar: React.FC = () => {
   const characters = useStudioStore((s) => s.characters);
   const zenMode = useStudioStore((s) => s.zenMode);
   const toggleAutoposePin = useStudioStore((s) => s.toggleAutoposePin);
-  const toggleCharacterPartLock = useStudioStore((s) => s.toggleCharacterPartLock);
   const posingMode = useSettingsStore((s) => s.posingMode);
 
   const sm = studioController.sceneManager;
@@ -401,8 +400,7 @@ export const ContextToolbar: React.FC = () => {
           aria-label={locked ? 'Unlock part' : 'Lock part'}
           title={locked ? 'Unlock part against dragging' : 'Lock part against dragging'}
           onClick={() => {
-            toggleCharacterPartLock(activeChar.id, meta.boneName!);
-            studioController.sceneManager?.requestRender();
+            studioController.sceneManager?.togglePartLock(activeChar.id, meta.boneName!);
           }}
           className={`h-7 w-7 rounded-md flex items-center justify-center shrink-0 transition-colors cursor-pointer ${FLOAT_TEXT} ${
             locked

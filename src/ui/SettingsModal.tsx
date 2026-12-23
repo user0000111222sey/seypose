@@ -178,8 +178,11 @@ export const SettingsModal: React.FC = () => {
     setClearing(true);
     setClearFeedback(null);
     try {
+      // Otherwise a pending autosave rewrites the scene before the page reloads.
+      studioController.stopAutosave();
       const storageKeys = [
         'figurestudio_autosave_v1',
+        'figurestudio_autosave_v1_backup',
         'figurestudio_library_prefs_v1',
         'figurestudio_onboarding_seen_v1',
         'figurestudio_app_settings_v1',
@@ -219,6 +222,7 @@ export const SettingsModal: React.FC = () => {
         window.location.reload();
       }, 650);
     } catch {
+      studioController.startAutosave();
       setClearFeedback('Could not clear all browser data.');
       setClearing(false);
     }
@@ -646,9 +650,7 @@ export const SettingsModal: React.FC = () => {
                   checked={settings.showRigOverlay}
                   onChange={(v) => {
                     settings.updateSettings({ showRigOverlay: v });
-                    studioController.sceneManager?.syncAllCharactersState({
-                      syncHandsFromSliders: false,
-                    });
+                    studioController.sceneManager?.syncAllCharacterHandles();
                     studioController.sceneManager?.syncSelectionGizmo();
                   }}
                 />
@@ -758,6 +760,7 @@ export const SettingsModal: React.FC = () => {
                     ['Toggle Handles', 'Space'],
                     ['Zen Mode', 'H'],
                     ['Undo / Redo', 'Ctrl+Z / Ctrl+Y'],
+                    ['Camera Views / Orbit', 'Numpad'],
                     ['Duplicate Linked Prop', 'Shift+D'],
                     ['Save Pose', 'Ctrl+S'],
                     ['Camera Bookmarks', '1 – 5'],
