@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import { createDefaultCameraSettings } from '../core/camera';
+import { sanitizeSelection } from '../core/historyReconcile';
 import { historyManager, type HistorySnapshot } from '../core/history';
+import { keepLockedRotations } from '../core/partLocks';
 import { createDefaultEnvironment, createLightPreset } from '../core/lights';
 import { createDefaultHandState } from '../core/poseService';
 import { DEFAULT_PROPORTIONS } from '../core/rigSchema';
@@ -260,6 +262,8 @@ interface StudioState {
     value: number
   ) => void;
   setCharacterHandState: (id: string, side: HandSide, state: HandPoseState) => void;
+  /** Marks hands whose finger bones were posed directly, so slider values are not reapplied over them. */
+  markHandsCustomDriven: (id: string, sides: HandSide[]) => void;
 
   updateCamera: (patch: Partial<CameraSettings>) => void;
   updateCameraOverlays: (patch: Partial<CameraSettings['overlays']>) => void;
@@ -303,6 +307,7 @@ interface StudioState {
   setStatusMessage: (msg: string | null) => void;
 
   pushHistory: (label: string) => void;
+  clearHistory: () => void;
   undo: () => HistorySnapshot | null;
   redo: () => HistorySnapshot | null;
   restoreSnapshot: (snap: HistorySnapshot) => void;
@@ -586,7 +591,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   updateCharacter: (id, patch) =>
     set((s) => ({
-      characters: s.characters.map((c) => (c.id === id ? { ...c, ...patch } : c)),
+      characters: s.characters.map((c) => {
+        if (c.id !== id) return c;
+        const boneRotations = patch.boneRotations && keepLockedRotations(c, patch.boneRotations);
+        return { ...c, ...patch, ...(boneRotations ? { boneRotations } : {}) };
+      }),
     })),
 
   updateCharacterRig: (id, rig) =>
@@ -656,7 +665,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         const hand = {
           ...c.hands[side],
           [field]: { ...c.hands[side][field] },
-          customDriven: false,
+          // A single finger change must not mark the rest of a hand-posed hand as slider driven.
+          customDriven: finger !== 'all' && Boolean(c.hands[side].customDriven),
         };
         if (finger === 'all') {
           for (const f of ['thumb', 'index', 'middle', 'ring', 'pinky'] as FingerName[]) {
@@ -666,6 +676,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           hand[field][finger] = value;
         }
         return { ...c, hands: { ...c.hands, [side]: hand } };
+      }),
+    })),
+
+  markHandsCustomDriven: (id, sides) =>
+    set((s) => ({
+      characters: s.characters.map((c) => {
+        if (c.id !== id) return c;
+        const hands = { ...c.hands };
+        for (const side of sides) hands[side] = { ...hands[side], customDriven: true };
+        return { ...c, hands };
       }),
     })),
 
@@ -802,6 +822,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setErrorMessage: (errorMessage) => set({ errorMessage }),
   setStatusMessage: (statusMessage) => set({ statusMessage }),
 
+  clearHistory: () => {
+    historyManager.clear();
+    set({ canUndo: false, canRedo: false });
+  },
+
   pushHistory: (label) => {
     const s = get();
     historyManager.push({
@@ -833,6 +858,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     });
     if (prev) {
       set({
+        selection: sanitizeSelection(s.selection, { ...prev, props: prev.props ?? [] }),
         characters: prev.characters,
         activeCharacterId: prev.activeCharacterId,
         camera: prev.camera,
@@ -863,6 +889,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     });
     if (next) {
       set({
+        selection: sanitizeSelection(s.selection, { ...next, props: next.props ?? [] }),
         characters: next.characters,
         activeCharacterId: next.activeCharacterId,
         camera: next.camera,
