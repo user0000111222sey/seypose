@@ -154,3 +154,8 @@ export function createDefaultCameraSettings(): CameraSettings {
     },
   };
 }
+
+/** A stored orthographic zoom, or 1 for older saves and unusable values. */
+export function safeZoom(zoom: unknown): number {
+  return typeof zoom === 'number' && Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+}

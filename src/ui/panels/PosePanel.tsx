@@ -424,7 +424,7 @@ export const PosePanel: React.FC = () => {
                 onCommit={() => pushHistory(`${f.label} curl`)}
                 onChange={(v) => {
                   updateCharacterHand(char.id, handSide, f.key, 'curl', v);
-                  studioController.sceneManager?.syncCharacterHand(char.id, handSide);
+                  studioController.sceneManager?.syncCharacterHand(char.id, handSide, f.key);
                 }}
               />
             ))}
