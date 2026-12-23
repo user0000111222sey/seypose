@@ -7113,6 +7113,23 @@ export class SceneManager {
     this.animateCameraTo(position, t, st.camera.fov, 0);
   }
 
+  /** Steps the camera around its target; positive polar moves it lower. */
+  public orbitView(azimuthDeg: number, polarDeg: number): void {
+    const st = useStudioStore.getState();
+    const target = this.orbitControls.target.clone();
+    const orbit = new THREE.Spherical().setFromVector3(
+      this.activeCamera.position.clone().sub(target)
+    );
+    orbit.theta += THREE.MathUtils.degToRad(azimuthDeg);
+    orbit.phi = THREE.MathUtils.clamp(
+      orbit.phi + THREE.MathUtils.degToRad(polarDeg),
+      0.01,
+      Math.PI - 0.01
+    );
+    const position = new THREE.Vector3().setFromSpherical(orbit).add(target);
+    this.animateCameraTo(position, target, st.camera.fov, st.camera.roll);
+  }
+
   public focusOnSelection(): void {
     const target = this.getFocusTarget();
     const offset = this.activeCamera.position.clone().sub(this.orbitControls.target);

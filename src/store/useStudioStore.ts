@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { createDefaultCameraSettings } from '../core/camera';
+import { sanitizeSelection } from '../core/historyReconcile';
 import { historyManager, type HistorySnapshot } from '../core/history';
 import { createDefaultEnvironment, createLightPreset } from '../core/lights';
 import { createDefaultHandState } from '../core/poseService';
@@ -303,6 +304,7 @@ interface StudioState {
   setStatusMessage: (msg: string | null) => void;
 
   pushHistory: (label: string) => void;
+  clearHistory: () => void;
   undo: () => HistorySnapshot | null;
   redo: () => HistorySnapshot | null;
   restoreSnapshot: (snap: HistorySnapshot) => void;
@@ -802,6 +804,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setErrorMessage: (errorMessage) => set({ errorMessage }),
   setStatusMessage: (statusMessage) => set({ statusMessage }),
 
+  clearHistory: () => {
+    historyManager.clear();
+    set({ canUndo: false, canRedo: false });
+  },
+
   pushHistory: (label) => {
     const s = get();
     historyManager.push({
@@ -833,6 +840,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     });
     if (prev) {
       set({
+        selection: sanitizeSelection(s.selection, { ...prev, props: prev.props ?? [] }),
         characters: prev.characters,
         activeCharacterId: prev.activeCharacterId,
         camera: prev.camera,
@@ -863,6 +871,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     });
     if (next) {
       set({
+        selection: sanitizeSelection(s.selection, { ...next, props: next.props ?? [] }),
         characters: next.characters,
         activeCharacterId: next.activeCharacterId,
         camera: next.camera,

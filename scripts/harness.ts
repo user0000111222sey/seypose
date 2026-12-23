@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import fs from 'fs';
+import { fileURLToPath } from 'url';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { normalizeImportedModel, extractBones } from '../src/io/modelLoader';
 import { validateRigBones, buildHumanoidRig } from '../src/core/rigSchema';
@@ -9,7 +10,9 @@ import {
 } from '../src/core/ik';
 import type { CharacterRuntime, CharacterData } from '../src/core/types';
 
-export function loadXBot(path = '/mnt/user-data/uploads/X_Bot.fbx') {
+const DEFAULT_MODEL = fileURLToPath(new URL('../public/assets/default_model.fbx', import.meta.url));
+
+export function loadXBot(path = DEFAULT_MODEL) {
   const buf = fs.readFileSync(path);
   const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
   const fbx = new FBXLoader().parse(ab as ArrayBuffer, '');

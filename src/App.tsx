@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { furnitureController } from './core/furnitureController';
+import { isModifiedKey, isTypingTarget } from './core/keyboard';
 import { isSelectionLocked } from './core/sceneLock';
 import { studioController } from './core/studioController';
 import { useLibraryStore } from './store/useLibraryStore';
@@ -20,19 +21,36 @@ import { useSettingsStore } from './store/useSettingsStore';
 
 export default function App() {
   useEffect(() => {
+    // Read on focus: by the time a key is down, :focus-visible also matches a clicked button.
+    let keyboardFocused: EventTarget | null = null;
+    const onFocusIn = (e: FocusEvent) => {
+      const el = e.target as HTMLElement;
+      keyboardFocused = el.matches(':focus-visible') ? el : null;
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      const isTextInput = Boolean(
-        target &&
-          (target.tagName === 'INPUT' ||
-            target.tagName === 'SELECT' ||
-            target.tagName === 'TEXTAREA')
+      const isTextInput = isTypingTarget(target);
+      // A focused slider uses Home and End itself.
+      if ((target as HTMLInputElement | null)?.type === 'range' && ['Home', 'End'].includes(e.key)) {
+        return;
+      }
+
+      const projects = useProjectsStore.getState();
+      const studio = useStudioStore.getState();
+      const modalOpen = Boolean(
+        studio.showShortcutsModal ||
+          studio.boneMappingCharId ||
+          useSettingsStore.getState().settingsOpen ||
+          projects.panelOpen ||
+          projects.saveModalOpen ||
+          useLibraryStore.getState().savePromptMode
       );
 
       // Save Scene Project (Ctrl+Shift+S) or Save Body Pose (Ctrl+S / Cmd+S)
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        if (!isTextInput) {
+        if (!isTextInput && !modalOpen) {
           if (e.shiftKey) {
             useProjectsStore.getState().openSaveModal('save');
           } else {
@@ -51,6 +69,10 @@ export default function App() {
       }
 
       if (isTextInput) {
+        return;
+      }
+      // Nothing may change the scene behind a dialog. '?' still closes its own guide.
+      if (modalOpen && !(studio.showShortcutsModal && e.key === '?')) {
         return;
       }
 
@@ -97,6 +119,51 @@ export default function App() {
         st.setShowShortcutsModal(!st.showShortcutsModal);
         return;
       }
+
+      if (isModifiedKey(e)) return;
+
+      // Numpad views follow Blender. Matched on e.code so NumLock does not matter.
+      if (e.code.startsWith('Numpad') && /[0-9]$/.test(e.code)) {
+        const sm = studioController.sceneManager;
+        const opposite = e.ctrlKey;
+        e.preventDefault();
+        switch (e.code.slice(-1)) {
+          case '1':
+            studioController.setCameraPreset(opposite ? 'back' : 'front');
+            break;
+          case '3':
+            studioController.setCameraPreset(opposite ? 'left' : 'right');
+            break;
+          case '7':
+            studioController.setCameraPreset(opposite ? 'bottom' : 'top');
+            break;
+          case '4':
+            sm?.orbitView(-15, 0);
+            break;
+          case '6':
+            sm?.orbitView(15, 0);
+            break;
+          case '8':
+            sm?.orbitView(0, -15);
+            break;
+          case '2':
+            sm?.orbitView(0, 15);
+            break;
+          case '9':
+            sm?.orbitView(180, 0);
+            break;
+          case '5':
+            st.updateCamera({ orthographic: !st.camera.orthographic });
+            sm?.applyCameraSettingsFromStore();
+            break;
+          case '0':
+            sm?.toggleRenderCameraView(!st.camera.useRenderCamera);
+            break;
+        }
+        return;
+      }
+      // Ctrl only means something on the numpad.
+      if (e.ctrlKey) return;
 
       switch (e.key.toLowerCase()) {
         case 'q':
@@ -148,6 +215,13 @@ export default function App() {
           st.setZenMode(!st.zenMode);
           break;
         case ' ':
+          // Keyboard users press a focused control with Space.
+          if (
+            target === keyboardFocused &&
+            target?.matches('button, [role=button], summary, a[href], input')
+          ) {
+            break;
+          }
           e.preventDefault();
           {
             const next = !(st.display.showJointHandles || st.display.showIKHandles);
@@ -175,17 +249,7 @@ export default function App() {
         case '3':
         case '4':
         case '5':
-          if (e.code.startsWith('Numpad')) {
-            if (e.key === '1') studioController.setCameraPreset(e.ctrlKey ? 'back' : 'front');
-            if (e.key === '3') studioController.setCameraPreset(e.ctrlKey ? 'left' : 'right');
-          } else {
-            studioController.recallBookmark(parseInt(e.key, 10) - 1);
-          }
-          break;
-        case '7':
-          if (e.code === 'Numpad7') {
-            studioController.setCameraPreset(e.ctrlKey ? 'bottom' : 'top');
-          }
+          studioController.recallBookmark(parseInt(e.key, 10) - 1);
           break;
         default:
           break;
@@ -193,7 +257,11 @@ export default function App() {
     };
 
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    document.addEventListener('focusin', onFocusIn);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('focusin', onFocusIn);
+    };
   }, []);
 
   return (
