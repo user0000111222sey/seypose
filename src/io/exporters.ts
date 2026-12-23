@@ -1,3 +1,4 @@
+import { poseProblem, sceneProblem } from './sceneValidation';
 import * as THREE from 'three';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import { warpNDCToFisheye } from '../shaders/fisheyeShader';
@@ -207,20 +208,43 @@ export function renderOpenPoseCanvas(
 
 export const AUTOSAVE_STORAGE_KEY = 'figurestudio_autosave_v1';
 
-export function saveProjectToLocalStorage(project: SceneProjectJSONV1): void {
+/** Returns false when the browser refused the write (storage full or blocked). */
+export function saveProjectToLocalStorage(project: SceneProjectJSONV1): boolean {
   try {
     localStorage.setItem(AUTOSAVE_STORAGE_KEY, JSON.stringify(project));
+    return true;
   } catch {
-    // Ignore quota errors
+    return false;
   }
 }
 
+export const AUTOSAVE_BACKUP_KEY = `${AUTOSAVE_STORAGE_KEY}_backup`;
+
+export function readRawAutosave(): string | null {
+  try {
+    return localStorage.getItem(AUTOSAVE_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+/** Keeps a copy of an autosave that could not be restored. */
+export function backupAutosave(raw: string): boolean {
+  try {
+    localStorage.setItem(AUTOSAVE_BACKUP_KEY, raw);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Null when there is no autosave or it is not a valid scene. */
 export function loadProjectFromLocalStorage(): SceneProjectJSONV1 | null {
   try {
-    const raw = localStorage.getItem(AUTOSAVE_STORAGE_KEY);
+    const raw = readRawAutosave();
     if (!raw) return null;
     const parsed = JSON.parse(raw) as SceneProjectJSONV1;
-    if (parsed?.schema === 'figurestudio.scene' && parsed.version === 1) {
+    if (validateSceneJSON(parsed)) {
       return {
         ...parsed,
         anatomicalLimits: parsed.anatomicalLimits ?? false,
@@ -234,13 +258,11 @@ export function loadProjectFromLocalStorage(): SceneProjectJSONV1 | null {
 }
 
 export function validatePoseJSON(data: unknown): data is PoseJSONV1 {
-  const p = data as PoseJSONV1;
-  return Boolean(p && p.schema === 'figurestudio.pose' && p.version === 1 && p.bones);
+  return poseProblem(data) === null;
 }
 
 export function validateSceneJSON(data: unknown): data is SceneProjectJSONV1 {
-  const s = data as SceneProjectJSONV1;
-  return Boolean(s && s.schema === 'figurestudio.scene' && s.version === 1 && Array.isArray(s.characters));
+  return sceneProblem(data) === null;
 }
 
 export function buildSceneProjectJSON(params: {
