@@ -31,6 +31,7 @@ import {
 } from '../store/useStudioStore';
 import type { CameraViewPreset } from './camera';
 import type { HistorySnapshot } from './history';
+import { shapeKeysForRestore, staleRuntimeIds } from './historyReconcile';
 import {
   applyCharacterProportions,
   captureEffectorRotationsFromSkeleton,
@@ -88,6 +89,13 @@ function mergeViewParams(saved?: Partial<ViewModeParameters>): ViewModeParameter
 class StudioController {
   public sceneManager: SceneManager | null = null;
   private autosaveTimer: number | null = null;
+
+  /** Source files of imported models, so undo can bring them back before the library has them. */
+  private importedModels = new Map<string, { buffer: ArrayBuffer; fileName: string }>();
+  /** Undo and redo run one at a time because rebuilding a model is asynchronous. */
+  private historyQueue: Promise<void> = Promise.resolve();
+  /** Bumped when another scene replaces this one, to drop undo work still in flight. */
+  private sceneGeneration = 0;
 
   public async mountViewport(container: HTMLElement): Promise<void> {
     if (this.sceneManager) {
@@ -330,6 +338,7 @@ class StudioController {
     const st = useStudioStore.getState();
     st.setLoadingMessage('Creating new scene...');
     try {
+      this.resetSceneHistory();
       for (const c of st.characters) {
         this.sceneManager.removeCharacterRuntime(c.id);
       }
@@ -425,6 +434,7 @@ class StudioController {
       }
       st.pushHistory(`Import ${file.name}`);
       const charData = this.registerLoadedCharacter(loaded, st.characters.length);
+      this.importedModels.set(charData.id, { buffer: buffer.slice(0), fileName: file.name });
       void libraryController
         .captureImportedCharacter(
           file,
@@ -861,18 +871,81 @@ class StudioController {
     }
   }
 
-  public performUndo(): void {
-    const prev = useStudioStore.getState().undo();
-    if (prev) this.applySnapshotToRuntime(prev);
+  public performUndo(): Promise<void> {
+    return this.stepHistory('undo');
   }
 
-  public performRedo(): void {
-    const next = useStudioStore.getState().redo();
-    if (next) this.applySnapshotToRuntime(next);
+  public performRedo(): Promise<void> {
+    return this.stepHistory('redo');
   }
 
-  private applySnapshotToRuntime(snap: HistorySnapshot): void {
+  private stepHistory(direction: 'undo' | 'redo'): Promise<void> {
+    this.historyQueue = this.historyQueue.then(async () => {
+      const before = useStudioStore.getState().characters;
+      const snap = useStudioStore.getState()[direction]();
+      if (!snap) return;
+      const generation = this.sceneGeneration;
+      try {
+        await this.createMissingRuntimes(snap);
+        if (generation !== this.sceneGeneration) return;
+        this.applySnapshotToRuntime(snap, before);
+      } catch (err) {
+        useStudioStore
+          .getState()
+          .setErrorMessage(err instanceof Error ? err.message : `Failed to ${direction}.`);
+      }
+    });
+    return this.historyQueue;
+  }
+
+  private resetSceneHistory(): void {
+    this.sceneGeneration++;
+    this.importedModels.clear();
+    useStudioStore.getState().clearHistory();
+  }
+
+  private async loadModelFor(char: CharacterData): Promise<LoadedModelResult> {
+    const imported = this.importedModels.get(char.id);
+    if (imported) return loadModelFromBuffer(imported.buffer.slice(0), imported.fileName);
+    if (char.libraryCharacterId) {
+      const record = await getCharacterRecord(char.libraryCharacterId);
+      if (record?.buffer) return loadModelFromBuffer(record.buffer.slice(0), record.fileName);
+    }
+    return loadDefaultOrFallbackCharacter();
+  }
+
+  private async createMissingRuntimes(snap: HistorySnapshot): Promise<void> {
+    const sm = this.sceneManager;
+    if (!sm) return;
+    const missing = snap.characters.filter((c) => !sm.getRuntime(c.id));
+    if (missing.length === 0) return;
+    const st = useStudioStore.getState();
+    const generation = this.sceneGeneration;
+    st.setLoadingMessage('Restoring character...');
+    try {
+      for (const char of missing) {
+        const loaded = await this.loadModelFor(char);
+        if (generation !== this.sceneGeneration) return;
+        const rt = sm.addCharacterRuntime(
+          char.id,
+          loaded.object,
+          loaded.bones,
+          char.rig.slotToBoneName,
+          loaded.debugInfo
+        );
+        st.setRigDebugInfo(char.id, { ...rt.debugInfo });
+      }
+    } finally {
+      st.setLoadingMessage(null);
+    }
+  }
+
+  private applySnapshotToRuntime(snap: HistorySnapshot, before: CharacterData[]): void {
     if (!this.sceneManager) return;
+    const runtimeIds = this.sceneManager.getAllRuntimes().map((rt) => rt.id);
+    for (const id of staleRuntimeIds(runtimeIds, snap.characters)) {
+      this.sceneManager.removeCharacterRuntime(id);
+    }
     for (const char of snap.characters) {
       const rt = this.sceneManager.getRuntime(char.id);
       if (!rt) continue;
@@ -880,6 +953,11 @@ class StudioController {
       rt.rootGroup.quaternion.set(...char.rootRotation);
       applyCharacterProportions(rt, char.proportions);
       restoreBoneTransforms(rt, char.boneRotations, char.hipsPosition);
+      const previousKeys = before.find((c) => c.id === char.id)?.shapeKeys;
+      this.sceneManager.applyCharacterShapeKeys(
+        char.id,
+        shapeKeysForRestore(previousKeys, char.shapeKeys)
+      );
       this.sceneManager.syncHandlesForRuntime(rt);
     }
     this.sceneManager.applyCameraSettingsFromStore();
@@ -1058,6 +1136,8 @@ class StudioController {
   ): Promise<string[]> {
     if (!this.sceneManager) return [];
     const st = useStudioStore.getState();
+
+    this.resetSceneHistory();
 
     // Clear existing characters
     for (const c of st.characters) {
