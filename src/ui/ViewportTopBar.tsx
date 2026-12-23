@@ -114,7 +114,8 @@ export const ViewportTopBar: React.FC = () => {
       }
       setStatusMessage('Pose mode — drag any body part directly');
     }
-    studioController.sceneManager?.syncAllCharactersState({ syncHandsFromSliders: false });
+    // A mode switch only refreshes the handles; re-solving IK here would change the pose.
+    studioController.sceneManager?.syncAllCharacterHandles();
     studioController.sceneManager?.syncSelectionGizmo();
     studioController.sceneManager?.syncAutoposeOverlays();
   };

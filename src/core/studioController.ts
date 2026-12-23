@@ -4,13 +4,17 @@ import {
   downloadBlob,
   downloadJSON,
   exportCharacterToGLB,
+  AUTOSAVE_BACKUP_KEY,
+  backupAutosave,
   loadProjectFromLocalStorage,
+  readRawAutosave,
   renderOpenPoseCanvas,
   saveProjectToLocalStorage,
   validatePoseJSON,
   validateSceneJSON,
 } from '../io/exporters';
 import { getCharacterRecord } from '../io/libraryDB';
+import { sceneProblem } from '../io/sceneValidation';
 import { getProjectRecord } from '../io/projectsDB';
 import {
   loadDefaultOrFallbackCharacter,
@@ -31,6 +35,10 @@ import {
 } from '../store/useStudioStore';
 import type { CameraViewPreset } from './camera';
 import type { HistorySnapshot } from './history';
+import { holdLockedParts } from './partLocks';
+import { clampExportSize } from '../io/exportSize';
+import { DEFAULT_MODEL_ID, usesDefaultModel } from './modelRef';
+import { shapeKeysForRestore, staleRuntimeIds } from './historyReconcile';
 import {
   applyCharacterProportions,
   captureEffectorRotationsFromSkeleton,
@@ -85,9 +93,40 @@ function mergeViewParams(saved?: Partial<ViewModeParameters>): ViewModeParameter
   return base;
 }
 
+/** Store fields that end up in the saved scene. */
+const SAVED_STATE_KEYS = [
+  'characters',
+  'activeCharacterId',
+  'camera',
+  'viewportCamera',
+  'lights',
+  'environment',
+  'display',
+  'anatomicalLimits',
+  'mirrorMode',
+  'snapIKOnRelease',
+  'autopose',
+  'props',
+  'propDataMap',
+] as const;
+
 class StudioController {
   public sceneManager: SceneManager | null = null;
-  private autosaveTimer: number | null = null;
+  /** Removes the autosave listeners; null while autosave is off. */
+  private autosaveCleanup: (() => void) | null = null;
+  private autosaveFailing = false;
+
+  /** Source files of imported models, so undo can bring them back before the library has them. */
+  private importedModels = new Map<string, { buffer: ArrayBuffer; fileName: string }>();
+  /** Saved data of characters shown on the default rig because their model is missing. */
+  private fallbackOriginals = new Map<
+    string,
+    Pick<CharacterData, 'rig' | 'boneRotations' | 'hipsPosition'>
+  >();
+  /** Undo and redo run one at a time because rebuilding a model is asynchronous. */
+  private historyQueue: Promise<void> = Promise.resolve();
+  /** Bumped when another scene replaces this one, to drop undo work still in flight. */
+  private sceneGeneration = 0;
 
   public async mountViewport(container: HTMLElement): Promise<void> {
     if (this.sceneManager) {
@@ -122,10 +161,18 @@ class StudioController {
     // Stage 2: Character / saved scene
     preload.setTaskStatus('character', 'active', 'Loading...');
     preload.setStatus(0.18, 'Loading character rig...', 'Restoring scene & default_model.fbx');
+    const rawAutosave = readRawAutosave();
+    let autosaveSafe = true;
     try {
       const saved = loadProjectFromLocalStorage();
+      if (rawAutosave && !saved) throw new Error('The autosaved scene is damaged.');
       if (saved && saved.characters.length > 0) {
-        await this.restoreSceneProject(saved, true);
+        const missing = await this.restoreSceneProject(saved, true);
+        if (missing.length > 0) {
+          st.setErrorMessage(
+            `Could not load the model for ${missing.join(', ')}; showing the default rig. The saved reference is kept.`
+          );
+        }
         preload.setTaskStatus(
           'character',
           'done',
@@ -136,10 +183,19 @@ class StudioController {
         preload.setTaskStatus('character', 'done', 'X Bot ready');
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to initialize scene.';
-      st.setErrorMessage(msg);
-      preload.setError(msg);
+      const reason = err instanceof Error ? err.message : 'Failed to initialize scene.';
+      // Copy the autosave aside before anything can overwrite it.
+      autosaveSafe = !rawAutosave || backupAutosave(rawAutosave);
+      for (const rt of sm.getAllRuntimes()) sm.removeCharacterRuntime(rt.id);
+      useStudioStore.setState({ characters: [], activeCharacterId: null, selection: null });
       await this.addDefaultCharacter();
+      st.setErrorMessage(
+        !rawAutosave
+          ? reason
+          : autosaveSafe
+            ? `Your last scene could not be restored (${reason}). A copy is kept in browser storage as "${AUTOSAVE_BACKUP_KEY}".`
+            : `Your last scene could not be restored (${reason}) or backed up, so autosave is off to protect it.`
+      );
       preload.setTaskStatus('character', 'done', 'Fallback ready');
     } finally {
       st.setLoadingMessage(null);
@@ -207,7 +263,7 @@ class StudioController {
     sm.requestRender();
     preload.setTaskStatus('shaders', 'done', 'Ready');
 
-    this.startAutosave();
+    if (autosaveSafe) this.startAutosave();
 
     // Let progress bar settle cleanly at 100% for one short frame before fading out
     preload.setStatus(1, 'Workspace ready', 'Opening FigureStudio');
@@ -215,20 +271,47 @@ class StudioController {
     preload.finish();
   }
 
+  public stopAutosave(): void {
+    this.autosaveCleanup?.();
+    this.autosaveCleanup = null;
+  }
+
   public unmountViewport(): void {
-    if (this.autosaveTimer !== null) {
-      window.clearInterval(this.autosaveTimer);
-      this.autosaveTimer = null;
-    }
+    this.stopAutosave();
     this.sceneManager?.dispose();
     this.sceneManager = null;
   }
 
-  private startAutosave(): void {
-    if (this.autosaveTimer !== null) window.clearInterval(this.autosaveTimer);
-    this.autosaveTimer = window.setInterval(() => {
+  /**
+   * Saves shortly after the scene changes, and again when the page is hidden or
+   * closed, which also covers edits that only reached the 3D runtime.
+   */
+  public startAutosave(): void {
+    this.stopAutosave();
+    let timer: number | null = null;
+    const flush = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = null;
       this.persistAutosave();
-    }, 6000);
+    };
+    const unsubscribe = useStudioStore.subscribe((state, prev) => {
+      // Not restarted on later changes, so a long drag cannot postpone the save.
+      if (timer !== null) return;
+      if (SAVED_STATE_KEYS.some((key) => state[key] !== prev[key])) {
+        timer = window.setTimeout(flush, 1000);
+      }
+    });
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flush();
+    };
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', onVisibility);
+    this.autosaveCleanup = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      unsubscribe();
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }
 
   public buildCurrentScenePayload(): SceneProjectJSONV1 {
@@ -237,6 +320,16 @@ class StudioController {
       const rt = this.sceneManager?.getRuntime(c.id);
       if (!rt) return c;
       const snap = snapshotBoneTransforms(rt);
+      const original = this.fallbackOriginals.get(c.id);
+      if (original) {
+        // Keep the missing model's data so it comes back when the model does.
+        return {
+          ...c,
+          rig: original.rig,
+          boneRotations: { ...original.boneRotations, ...snap.boneRotations },
+          hipsPosition: original.hipsPosition,
+        };
+      }
       return { ...c, boneRotations: snap.boneRotations, hipsPosition: snap.hipsPosition };
     });
 
@@ -260,7 +353,14 @@ class StudioController {
   public persistAutosave(): void {
     const st = useStudioStore.getState();
     if (st.characters.length === 0) return;
-    saveProjectToLocalStorage(this.buildCurrentScenePayload());
+    const saved = saveProjectToLocalStorage(this.buildCurrentScenePayload());
+    // Warn once per failure streak, not on every attempt.
+    if (!saved && !this.autosaveFailing) {
+      st.setErrorMessage(
+        'Autosave failed: browser storage is full or blocked. Export the scene JSON to keep your work.'
+      );
+    }
+    this.autosaveFailing = !saved;
   }
 
   public async saveCurrentProject(
@@ -307,6 +407,8 @@ class StudioController {
     }
     st.setLoadingMessage(`Opening "${record.name}"...`);
     try {
+      const problem = sceneProblem(record.scene);
+      if (problem) throw new Error(`"${record.name}" is damaged (bad value: ${problem}).`);
       const fallbackNames = await this.restoreSceneProject(record.scene, false);
       useProjectsStore.getState().setActiveProject(record.id, record.name, record.category);
       useProjectsStore.getState().setPanelOpen(false);
@@ -330,6 +432,7 @@ class StudioController {
     const st = useStudioStore.getState();
     st.setLoadingMessage('Creating new scene...');
     try {
+      this.resetSceneHistory();
       for (const c of st.characters) {
         this.sceneManager.removeCharacterRuntime(c.id);
       }
@@ -362,7 +465,7 @@ class StudioController {
     st.setLoadingMessage('Loading character...');
     try {
       const loaded = await loadDefaultOrFallbackCharacter();
-      this.registerLoadedCharacter(loaded, st.characters.length);
+      this.registerLoadedCharacter(loaded, st.characters.length, DEFAULT_MODEL_ID);
     } finally {
       st.setLoadingMessage(null);
     }
@@ -425,6 +528,10 @@ class StudioController {
       }
       st.pushHistory(`Import ${file.name}`);
       const charData = this.registerLoadedCharacter(loaded, st.characters.length);
+      this.importedModels.set(charData.id, { buffer: buffer.slice(0), fileName: file.name });
+      if (file.name.toLowerCase().endsWith('.vrm')) {
+        st.setStatusMessage('VRM imported as glTF: expressions, toon shading and spring bones are not supported.');
+      }
       void libraryController
         .captureImportedCharacter(
           file,
@@ -641,9 +748,30 @@ class StudioController {
   public removeCharacter(id: string): void {
     const st = useStudioStore.getState();
     st.pushHistory('Remove character');
+    this.releaseHeldProps(id);
     this.sceneManager?.removeCharacterRuntime(id);
     st.removeCharacter(id);
     this.sceneManager?.syncSelectionGizmo();
+  }
+
+  /** Leaves a character's held props where they are in the scene. */
+  private releaseHeldProps(characterId: string): void {
+    const sm = this.sceneManager;
+    if (!sm) return;
+    const st = useStudioStore.getState();
+    for (const prop of st.props) {
+      if (prop.attachment?.characterId !== characterId) continue;
+      const world = sm.getPropWorldTransform(prop.id);
+      const shared = st.propDataMap[prop.dataId];
+      if (!world) continue;
+      const patch = {
+        position: world.position.toArray(),
+        rotation: world.quaternion.toArray() as [number, number, number, number],
+        attachment: null,
+      };
+      st.updateProp(prop.id, patch);
+      if (shared) sm.syncPropInstanceToRuntime({ ...prop, ...patch }, shared);
+    }
   }
 
   public applyCustomBoneMapping(charId: string, slotToBoneName: Record<string, string>): void {
@@ -776,6 +904,7 @@ class StudioController {
 
     st.pushHistory(`Reset pose (${mode})`);
     resetCharacterPose(rt, mode);
+    holdLockedParts(rt, char);
     const targets = captureIKTargetsFromSkeleton(rt);
     const effRots = captureEffectorRotationsFromSkeleton(rt);
     const snap = snapshotBoneTransforms(rt);
@@ -802,6 +931,7 @@ class StudioController {
 
     st.pushHistory(limb ? `Reset ${limb}` : `Reset bone`);
     resetBoneOrLimb(rt, boneName, limb);
+    holdLockedParts(rt, char);
     const targets = captureIKTargetsFromSkeleton(rt);
     const effRots = captureEffectorRotationsFromSkeleton(rt);
     const snap = snapshotBoneTransforms(rt);
@@ -822,6 +952,7 @@ class StudioController {
 
     st.pushHistory(`Mirror pose (${direction})`);
     mirrorFullPose(rt, direction);
+    holdLockedParts(rt, char);
     const targets = captureIKTargetsFromSkeleton(rt);
     const effRots = captureEffectorRotationsFromSkeleton(rt);
     const snap = snapshotBoneTransforms(rt);
@@ -861,18 +992,98 @@ class StudioController {
     }
   }
 
-  public performUndo(): void {
-    const prev = useStudioStore.getState().undo();
-    if (prev) this.applySnapshotToRuntime(prev);
+  public performUndo(): Promise<void> {
+    return this.stepHistory('undo');
   }
 
-  public performRedo(): void {
-    const next = useStudioStore.getState().redo();
-    if (next) this.applySnapshotToRuntime(next);
+  public performRedo(): Promise<void> {
+    return this.stepHistory('redo');
   }
 
-  private applySnapshotToRuntime(snap: HistorySnapshot): void {
+  private stepHistory(direction: 'undo' | 'redo'): Promise<void> {
+    this.historyQueue = this.historyQueue.then(async () => {
+      const before = useStudioStore.getState().characters;
+      const snap = useStudioStore.getState()[direction]();
+      if (!snap) return;
+      const generation = this.sceneGeneration;
+      try {
+        await this.createMissingRuntimes(snap);
+        if (generation !== this.sceneGeneration) return;
+        this.applySnapshotToRuntime(snap, before);
+      } catch (err) {
+        useStudioStore
+          .getState()
+          .setErrorMessage(err instanceof Error ? err.message : `Failed to ${direction}.`);
+      }
+    });
+    return this.historyQueue;
+  }
+
+  private resetSceneHistory(): void {
+    this.sceneGeneration++;
+    this.importedModels.clear();
+    this.fallbackOriginals.clear();
+    useStudioStore.getState().clearHistory();
+  }
+
+  /** `isFallback` means the character's own model is gone and the default stands in. */
+  private async loadModelFor(
+    char: CharacterData
+  ): Promise<{ loaded: LoadedModelResult; isFallback: boolean }> {
+    try {
+      const imported = this.importedModels.get(char.id);
+      if (imported) {
+        const loaded = await loadModelFromBuffer(imported.buffer.slice(0), imported.fileName);
+        return { loaded, isFallback: false };
+      }
+      if (char.libraryCharacterId) {
+        const record = await getCharacterRecord(char.libraryCharacterId);
+        if (record?.buffer) {
+          const loaded = await loadModelFromBuffer(record.buffer.slice(0), record.fileName);
+          return { loaded, isFallback: false };
+        }
+      }
+    } catch (err) {
+      console.warn(`[FigureStudio] Could not load the model for "${char.name}":`, err);
+    }
+    return {
+      loaded: await loadDefaultOrFallbackCharacter(),
+      isFallback: !usesDefaultModel(char),
+    };
+  }
+
+  private async createMissingRuntimes(snap: HistorySnapshot): Promise<void> {
+    const sm = this.sceneManager;
+    if (!sm) return;
+    const missing = snap.characters.filter((c) => !sm.getRuntime(c.id));
+    if (missing.length === 0) return;
+    const st = useStudioStore.getState();
+    const generation = this.sceneGeneration;
+    st.setLoadingMessage('Restoring character...');
+    try {
+      for (const char of missing) {
+        const { loaded, isFallback } = await this.loadModelFor(char);
+        if (generation !== this.sceneGeneration) return;
+        const rt = sm.addCharacterRuntime(
+          char.id,
+          loaded.object,
+          loaded.bones,
+          isFallback ? validateRigBones(loaded.bones).slotToBoneName : char.rig.slotToBoneName,
+          loaded.debugInfo
+        );
+        st.setRigDebugInfo(char.id, { ...rt.debugInfo });
+      }
+    } finally {
+      st.setLoadingMessage(null);
+    }
+  }
+
+  private applySnapshotToRuntime(snap: HistorySnapshot, before: CharacterData[]): void {
     if (!this.sceneManager) return;
+    const runtimeIds = this.sceneManager.getAllRuntimes().map((rt) => rt.id);
+    for (const id of staleRuntimeIds(runtimeIds, snap.characters)) {
+      this.sceneManager.removeCharacterRuntime(id);
+    }
     for (const char of snap.characters) {
       const rt = this.sceneManager.getRuntime(char.id);
       if (!rt) continue;
@@ -880,9 +1091,17 @@ class StudioController {
       rt.rootGroup.quaternion.set(...char.rootRotation);
       applyCharacterProportions(rt, char.proportions);
       restoreBoneTransforms(rt, char.boneRotations, char.hipsPosition);
+      const previousKeys = before.find((c) => c.id === char.id)?.shapeKeys;
+      this.sceneManager.applyCharacterShapeKeys(
+        char.id,
+        shapeKeysForRestore(previousKeys, char.shapeKeys)
+      );
       this.sceneManager.syncHandlesForRuntime(rt);
     }
     this.sceneManager.applyCameraSettingsFromStore();
+    this.sceneManager.applyOrthoZoom(
+      snap.camera.useRenderCamera ? snap.camera.renderCameraState.zoom : snap.viewportCamera.zoom
+    );
     this.sceneManager.animateCameraTo(
       new THREE.Vector3(...snap.viewportCamera.position),
       new THREE.Vector3(...snap.viewportCamera.target),
@@ -911,6 +1130,7 @@ class StudioController {
       orthographic: bm.orthographic,
     });
     sm.applyCameraSettingsFromStore();
+    sm.applyOrthoZoom(bm.zoom);
     sm.animateCameraTo(
       new THREE.Vector3(...bm.position),
       new THREE.Vector3(...bm.target),
@@ -939,6 +1159,7 @@ class StudioController {
       fov: st.camera.fov,
       roll: st.camera.roll,
       orthographic: st.camera.orthographic,
+      zoom: sm.orthoCamera.zoom,
     });
     st.setStatusMessage(`Saved camera bookmark ${slot + 1}`);
   }
@@ -981,6 +1202,7 @@ class StudioController {
     if (!char || !rt) return;
 
     applyPoseJSONToRuntime(rt, pose);
+    holdLockedParts(rt, char);
     const snap = snapshotBoneTransforms(rt);
     const targets = captureIKTargetsFromSkeleton(rt);
     const effRots = captureEffectorRotationsFromSkeleton(rt);
@@ -1009,23 +1231,16 @@ class StudioController {
 
   public exportSceneProjectJSON(): void {
     this.persistAutosave();
-    const st = useStudioStore.getState();
-    const project = buildSceneProjectJSON({
-      characters: st.characters,
-      activeCharacterId: st.activeCharacterId,
-      camera: st.camera,
-      viewportCamera: st.viewportCamera,
-      lights: st.lights,
-      environment: st.environment,
-      display: st.display,
-      anatomicalLimits: st.anatomicalLimits,
-      mirrorMode: st.mirrorMode,
-      snapIKOnRelease: st.snapIKOnRelease,
-      autopose: st.autopose,
-      props: st.props,
-      propDataMap: st.propDataMap,
-    });
-    downloadJSON(project, `figurestudio_scene_${Date.now()}.json`);
+    const scene = this.buildCurrentScenePayload();
+    downloadJSON(scene, `figurestudio_scene_${Date.now()}.json`);
+    const local = scene.characters.filter((c) => !usesDefaultModel(c)).map((c) => c.name);
+    if (local.length > 0) {
+      useStudioStore
+        .getState()
+        .setErrorMessage(
+          `Exported. The models for ${local.join(', ')} are stored only in this browser; on another machine they load as the default rig.`
+        );
+    }
   }
 
   public async importSceneProjectJSONFile(file: File): Promise<void> {
@@ -1033,7 +1248,7 @@ class StudioController {
     try {
       const parsed = JSON.parse(await file.text()) as unknown;
       if (!validateSceneJSON(parsed)) {
-        st.setErrorMessage('Invalid FigureStudio scene project JSON.');
+        st.setErrorMessage(`Invalid FigureStudio scene project JSON (bad value: ${sceneProblem(parsed)}).`);
         return;
       }
       const fallbackNames = await this.restoreSceneProject(parsed, false);
@@ -1059,42 +1274,22 @@ class StudioController {
     if (!this.sceneManager) return [];
     const st = useStudioStore.getState();
 
-    // Clear existing characters
-    for (const c of st.characters) {
-      this.sceneManager.removeCharacterRuntime(c.id);
+    // Load every model before touching the current scene, so a failure leaves it intact.
+    const fallbackNames: string[] = [];
+    const models: { savedChar: CharacterData; loaded: LoadedModelResult; usedFallback: boolean }[] = [];
+    for (const savedChar of project.characters) {
+      const { loaded, isFallback } = await this.loadModelFor(savedChar);
+      if (isFallback) fallbackNames.push(savedChar.name);
+      models.push({ savedChar, loaded, usedFallback: isFallback });
     }
 
-    const fallbackNames: string[] = [];
+    this.resetSceneHistory();
+    for (const rt of this.sceneManager.getAllRuntimes()) {
+      this.sceneManager.removeCharacterRuntime(rt.id);
+    }
+
     const restoredChars: CharacterData[] = [];
-    for (const savedChar of project.characters) {
-      let loaded: LoadedModelResult | null = null;
-      let usedFallback = false;
-
-      // Try to reload exact saved library model if referenced; otherwise fall back cleanly to default model
-      if (savedChar.libraryCharacterId) {
-        try {
-          const libRec = await getCharacterRecord(savedChar.libraryCharacterId);
-          if (libRec?.buffer) {
-            loaded = await loadModelFromBuffer(libRec.buffer.slice(0), libRec.fileName);
-          }
-        } catch {
-          loaded = null;
-        }
-      }
-
-      if (!loaded) {
-        if (savedChar.sourceType !== 'procedural' && savedChar.libraryCharacterId !== 'char_default_xbot') {
-          usedFallback = true;
-          fallbackNames.push(savedChar.name);
-        }
-        loaded = await loadDefaultOrFallbackCharacter();
-        if (loaded.sourceType === 'procedural' && savedChar.sourceType !== 'procedural') {
-          console.warn(
-            `[FigureStudio] Saved character "${savedChar.name}" fell back to procedural mannequin because default_model.fbx could not be loaded.`
-          );
-        }
-      }
-
+    for (const { savedChar, loaded, usedFallback } of models) {
       const fallbackRig = validateRigBones(loaded.bones);
       const slotMap = usedFallback ? fallbackRig.slotToBoneName : savedChar.rig.slotToBoneName;
       const rt = this.sceneManager.addCharacterRuntime(
@@ -1115,13 +1310,22 @@ class StudioController {
       rt.debugInfo.boneOrientation = generateBoneOrientationDiagnostic(rt);
       st.setRigDebugInfo(savedChar.id, { ...rt.debugInfo });
 
+      if (usedFallback) {
+        this.fallbackOriginals.set(savedChar.id, {
+          rig: savedChar.rig,
+          boneRotations: savedChar.boneRotations,
+          hipsPosition: savedChar.hipsPosition,
+        });
+      }
+
       restoredChars.push({
         ...savedChar,
         locked: savedChar.locked ?? false,
         rig: {
           ...fallbackRig,
           ...savedChar.rig,
-          slotToBoneName: slotMap,
+          // The saved map, even on a fallback rig: it belongs to the missing model.
+          slotToBoneName: savedChar.rig.slotToBoneName,
           missingRequiredBones:
             savedChar.rig.missingRequiredBones ?? savedChar.rig.missingBones ?? [],
           requiredMatched: savedChar.rig.requiredMatched ?? fallbackRig.requiredMatched,
@@ -1205,6 +1409,9 @@ class StudioController {
     this.sceneManager.syncRenderCameraHelper();
     this.sceneManager.syncSelectionGizmo();
     this.sceneManager.applyCameraSettingsFromStore();
+    this.sceneManager.applyOrthoZoom(
+      project.camera.useRenderCamera ? project.camera.renderCameraState.zoom : project.viewportCamera.zoom
+    );
     this.sceneManager.activeCamera.position.set(...project.viewportCamera.position);
     this.sceneManager.orbitControls.target.set(...project.viewportCamera.target);
     this.sceneManager.orbitControls.update();
@@ -1228,42 +1435,48 @@ class StudioController {
     if (!this.sceneManager) return;
     const st = useStudioStore.getState();
 
-    let canvas: HTMLCanvasElement;
-    if (options.pass === 'openpose') {
-      const cam = this.sceneManager.getExportCamera(options.width / Math.max(options.height, 1));
-      canvas = renderOpenPoseCanvas(
-        options.width,
-        options.height,
-        cam,
-        this.sceneManager.getAllRuntimes(),
-        st.camera
-      );
-    } else {
-      canvas = this.sceneManager.renderExportCanvas({
-        width: options.width,
-        height: options.height,
-        pass: options.pass,
-        transparentBackground: options.transparentBackground && options.format === 'png',
-      });
-    }
+    const maxSide = this.sceneManager.renderer.capabilities.maxTextureSize;
+    const { width, height } = clampExportSize(options.width, options.height, maxSide);
+    const clamped = width !== options.width || height !== options.height;
+    // The clipboard only accepts PNG, whatever format is selected for downloads.
+    const format = options.copyToClipboard ? 'png' : options.format;
 
-    const mime = options.format === 'jpg' ? 'image/jpeg' : 'image/png';
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, mime, 0.95)
-    );
-    if (!blob) return;
+    let blob: Blob | null = null;
+    try {
+      let canvas: HTMLCanvasElement;
+      if (options.pass === 'openpose') {
+        const cam = this.sceneManager.getExportCamera(width / height);
+        canvas = renderOpenPoseCanvas(width, height, cam, this.sceneManager.getAllRuntimes(), st.camera);
+      } else {
+        canvas = this.sceneManager.renderExportCanvas({
+          width,
+          height,
+          pass: options.pass,
+          transparentBackground: options.transparentBackground && format === 'png',
+        });
+      }
+      const mime = format === 'jpg' ? 'image/jpeg' : 'image/png';
+      blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, mime, 0.95));
+    } catch (err) {
+      console.error('Export failed', err);
+    }
+    if (!blob) {
+      st.setErrorMessage(`Export failed at ${width}×${height}. Try a smaller size.`);
+      return;
+    }
 
     if (options.copyToClipboard) {
       try {
         await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
         st.setStatusMessage('Rendered frame copied to clipboard.');
       } catch {
-        downloadBlob(blob, `figurestudio_${options.pass}.${options.format}`);
+        downloadBlob(blob, `figurestudio_${options.pass}.${format}`);
         st.setStatusMessage('Clipboard restricted; downloaded image instead.');
       }
     } else {
-      downloadBlob(blob, `figurestudio_${options.pass}_${options.width}x${options.height}.${options.format}`);
-      st.setStatusMessage(`Exported ${options.pass.toUpperCase()} (${options.width}×${options.height}).`);
+      downloadBlob(blob, `figurestudio_${options.pass}_${width}x${height}.${format}`);
+      const note = clamped ? ` Reduced to the GPU limit of ${maxSide}px.` : '';
+      st.setStatusMessage(`Exported ${options.pass.toUpperCase()} (${width}×${height}).${note}`);
     }
   }
 
@@ -1271,7 +1484,15 @@ class StudioController {
     const rt = this.sceneManager?.getRuntime(charId);
     const char = useStudioStore.getState().characters.find((c) => c.id === charId);
     if (!rt || !char) return;
-    await exportCharacterToGLB(rt, `${char.name.toLowerCase().replace(/\s+/g, '_')}.glb`);
+    const loose = this.sceneManager?.getLoosePropObjects() ?? [];
+    try {
+      const propMaterials = this.sceneManager?.getPropMaterials() ?? new Map();
+      await exportCharacterToGLB(rt, loose, propMaterials, `${char.name.toLowerCase().replace(/\s+/g, '_')}.glb`);
+    } catch (err) {
+      console.error('GLB export failed', err);
+      useStudioStore.getState().setErrorMessage(`Could not export ${char.name} as GLB.`);
+      return;
+    }
     useStudioStore.getState().setStatusMessage(`Exported ${char.name} as GLB.`);
   }
 }

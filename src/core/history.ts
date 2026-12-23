@@ -15,6 +15,7 @@ export interface HistorySnapshot {
   viewportCamera: {
     position: [number, number, number];
     target: [number, number, number];
+    zoom?: number;
   };
   lights: SceneLightData[];
   environment: EnvironmentSettings;

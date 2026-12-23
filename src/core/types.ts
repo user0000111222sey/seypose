@@ -483,6 +483,8 @@ export interface CharacterData {
 }
 
 export interface CameraBookmark {
+  /** Orthographic zoom. Missing in older saves, which means 1. */
+  zoom?: number;
   name: string;
   position: [number, number, number];
   target: [number, number, number];
@@ -510,6 +512,7 @@ export interface CameraSettings {
     fov: number;
     roll: number;
     orthographic: boolean;
+    zoom?: number;
   };
   bookmarks: (CameraBookmark | null)[];
   overlays: {
@@ -737,6 +740,7 @@ export interface SceneProjectJSONV1 {
   viewportCamera: {
     position: [number, number, number];
     target: [number, number, number];
+    zoom?: number;
   };
   lights: SceneLightData[];
   environment: EnvironmentSettings;
