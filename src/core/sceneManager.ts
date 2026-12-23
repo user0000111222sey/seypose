@@ -85,6 +85,7 @@ import {
   type HybridSolveOptions,
 } from './hybridSolver';
 import { poseStateToStorePatch } from './poseState';
+import { holdLockedParts } from './partLocks';
 import {
   FINGER_CAPITALIZED,
   FINGER_NAMES,
@@ -111,6 +112,7 @@ import { buildProceduralStudioEnvironment, kelvinToHex } from './lights';
 import {
   HAND_PRESETS,
   applyHandPoseToSkeleton,
+  applySingleFingerPose,
   getFingerBoneCurlAxisLocal,
   mirrorBoneLive,
   resetBoneOrLimb,
@@ -425,6 +427,7 @@ export class SceneManager {
     spineSnapshot: SpineDragSnapshot | null;
   } | null = null;
   private activeFingerDrag: {
+    pointerId: number;
     charId: string;
     side: HandSide;
     finger: FingerName;
@@ -435,6 +438,7 @@ export class SceneManager {
     grabOffset: THREE.Vector3;
     lastTargetPos: THREE.Vector3;
     tipHookRad: number;
+    restoreQuats: Map<string, THREE.Quaternion>;
     baseQuats: {
       b1: THREE.Quaternion;
       b2: THREE.Quaternion;
@@ -447,6 +451,7 @@ export class SceneManager {
     } | null;
   } | null = null;
   private activeSpreadDrag: {
+    pointerId: number;
     charId: string;
     side: HandSide;
     startClientX: number;
@@ -986,6 +991,7 @@ export class SceneManager {
         this.isDraggingGizmo = false;
         this.orbitControls.enabled = true;
         this.commitActiveDragToStore();
+        this.markSelectedFingerHandCustom();
         this.requestRender();
       },
       onHoverChange: (handle) => {
@@ -1754,6 +1760,8 @@ export class SceneManager {
   private onPointerDown = (e: PointerEvent): void => {
     this.pointerDownPos = { x: e.clientX, y: e.clientY };
     if (e.button !== 0) return;
+    // A finger or spread drag belongs to one pointer; ignore any other until it ends.
+    if (this.activeFingerDrag || this.activeSpreadDrag) return;
 
     const dom = this.renderer.domElement;
     const rect = dom.getBoundingClientRect();
@@ -1801,6 +1809,7 @@ export class SceneManager {
         const chain = getFingerChainGeometry(rt, fingerHit.side, fingerHit.finger);
         const oppChain = getFingerChainGeometry(rt, oppSide, fingerHit.finger);
         this.activeFingerDrag = {
+          pointerId: e.pointerId,
           charId: char.id,
           side: fingerHit.side,
           finger: fingerHit.finger,
@@ -1811,6 +1820,10 @@ export class SceneManager {
           grabOffset,
           lastTargetPos: startTipWorldPos.clone(),
           tipHookRad,
+          restoreQuats: new Map([
+            ...snapshotHandBoneQuats(rt, fingerHit.side),
+            ...snapshotHandBoneQuats(rt, oppSide),
+          ]),
           baseQuats: chain
             ? {
                 b1: chain.b1.quaternion.clone(),
@@ -1841,7 +1854,6 @@ export class SceneManager {
       const char = st.characters.find((c) => c.id === spreadHit.characterId);
       const rt = this.characterRuntimes.get(spreadHit.characterId);
       if (char && rt && !isCharacterLocked(char.id, st.characters)) {
-        st.pushHistory('Hand spread');
         const handSrc = char.hands[spreadHit.side];
         const group = rt.handSpreadMeshes.get(spreadHit.side);
         let axisScreenX = 1;
@@ -1871,6 +1883,7 @@ export class SceneManager {
         );
         const oppSide: HandSide = spreadHit.side === 'left' ? 'right' : 'left';
         this.activeSpreadDrag = {
+          pointerId: e.pointerId,
           charId: char.id,
           side: spreadHit.side,
           startClientX: e.clientX,
@@ -1919,7 +1932,7 @@ export class SceneManager {
           this.activeAutoposePress = null;
           this.pendingAutoposeMove = null;
           this.orbitControls.enabled = true;
-          this.syncAllCharactersState({ syncHandsFromSliders: false });
+          this.syncAllCharacterHandles();
         }
         if (this.activeHybridPress) {
           this.activeHybridPress = null;
@@ -2040,6 +2053,8 @@ export class SceneManager {
                     .getState()
                     .setStatusMessage(`${nowPinned ? 'Pinned' : 'Unpinned'} ${press.pinKey}`);
                   this.syncHandlesForRuntime(rt);
+                  // The press was a pin gesture: drop the drag so moving now needs a new press.
+                  autoposeController.cancelAndRestoreCurrentDrag();
                   this.syncAutoposeOverlays();
                   this.requestRender();
                 }
@@ -2215,6 +2230,9 @@ export class SceneManager {
     const dom = this.renderer.domElement;
     const rect = dom.getBoundingClientRect();
 
+    const handDrag = this.activeFingerDrag ?? this.activeSpreadDrag;
+    if (handDrag && handDrag.pointerId !== e.pointerId) return;
+
     // Live fingertip IK dragging
     if (this.activeFingerDrag) {
       const fd = this.activeFingerDrag;
@@ -2225,7 +2243,6 @@ export class SceneManager {
           const d = Math.hypot(e.clientX - fd.startClientX, e.clientY - fd.startClientY);
           if (d <= 4) return;
           fd.moved = true;
-          st.pushHistory('Finger IK');
         }
         const ndc = this.getUnwarpedNDC(e.clientX, e.clientY);
         _raycaster.setFromCamera(ndc, this.activeCamera);
@@ -2273,7 +2290,6 @@ export class SceneManager {
         if (!sd.moved) {
           if (Math.hypot(dx, dy) <= 4) return;
           sd.moved = true;
-          st.pushHistory('Hand spread');
           dom.style.cursor = 'grabbing';
         }
         const proj = dx * sd.axisScreenX + dy * sd.axisScreenY;
@@ -2329,6 +2345,7 @@ export class SceneManager {
     // Live Autopose direct whole-body drag
     if (this.activeAutoposePress && this.activeAutoposePress.pointerId === e.pointerId) {
       const press = this.activeAutoposePress;
+      if (press.longPressFired && press.pinKey) return;
       const dist = Math.hypot(e.clientX - press.startClientX, e.clientY - press.startClientY);
       if (!press.moved) {
         if (dist <= 4) return;
@@ -2435,6 +2452,8 @@ export class SceneManager {
 
   private onPointerUp = (e: PointerEvent): void => {
     const dom = this.renderer.domElement;
+    const handDrag = this.activeFingerDrag ?? this.activeSpreadDrag;
+    if (handDrag && handDrag.pointerId !== e.pointerId) return;
 
     if (this.blenderGizmo.active) {
       const wasPendingTrackball = this.blenderGizmo.isPendingTrackball;
@@ -2471,6 +2490,7 @@ export class SceneManager {
         this.syncSelectionGizmo();
         this.requestRender();
       } else if (rt && char) {
+        st.pushHistory('Finger IK');
         this.finishFingerIKDrag(rt, char, fd.side, fd.finger, fd.lastTargetPos, fd.tipHookRad);
       }
       return;
@@ -2500,6 +2520,7 @@ export class SceneManager {
         return;
       }
       if (char && rt) {
+        st.pushHistory('Hand spread');
         const snap = snapshotBoneTransforms(rt);
         const oppSide: HandSide = sd.side === 'left' ? 'right' : 'left';
         const nextHands = {
@@ -2560,7 +2581,7 @@ export class SceneManager {
       const rt = this.characterRuntimes.get(press.characterId);
       if (!press.moved) {
         autoposeController.cancelAndRestoreCurrentDrag();
-        if (press.selectionCandidate) {
+        if (press.selectionCandidate && !(press.longPressFired && press.pinKey)) {
           if (press.selectionCandidate.kind === 'bone') {
             this.selectBoneWithRepeatTapCycle(
               e.clientX,
@@ -2652,6 +2673,10 @@ export class SceneManager {
           }
           st.setActiveCharacter(hp.characterId);
           st.setSelection(hp.selectionCandidate);
+          if (hp.desc.finger && hp.desc.side) {
+            const sides: HandSide[] = st.mirrorMode ? ['left', 'right'] : [hp.desc.side];
+            st.markHandsCustomDriven(hp.characterId, sides);
+          }
           st.updateCharacter(hp.characterId, {
             ...patch,
             ik: {
@@ -2783,8 +2808,20 @@ export class SceneManager {
     this.requestRender();
   };
 
+  private restoreBoneQuats(charId: string, quats: Map<string, THREE.Quaternion>): void {
+    const rt = this.characterRuntimes.get(charId);
+    if (!rt) return;
+    for (const [name, q] of quats) rt.bonesByName.get(name)?.quaternion.copy(q);
+    rt.boundsDirty = true;
+    this.syncHandlesForRuntime(rt);
+    this.markShadowDirty();
+    this.requestRender();
+  }
+
   private onPointerCancel = (e: PointerEvent): void => {
     const dom = this.renderer.domElement;
+    const handDrag = this.activeFingerDrag ?? this.activeSpreadDrag;
+    if (handDrag && handDrag.pointerId !== e.pointerId) return;
     if (this.blenderGizmo.active) {
       this.blenderGizmo.onPointerUp();
       this.orbitControls.enabled = true;
@@ -2794,14 +2831,22 @@ export class SceneManager {
       this.activeFingerDragTarget.delete(
         `${this.activeFingerDrag.charId}:${this.activeFingerDrag.side}:${this.activeFingerDrag.finger}`
       );
+      const fd = this.activeFingerDrag;
+      const oppSide: HandSide = fd.side === 'left' ? 'right' : 'left';
+      this.activeFingerDragTarget.delete(`${fd.charId}:${oppSide}:${fd.finger}`);
+      this.restoreBoneQuats(fd.charId, fd.restoreQuats);
       this.activeFingerDrag = null;
       this.orbitControls.enabled = true;
       dom.releasePointerCapture?.(e.pointerId);
+      dom.style.cursor = 'default';
     }
     if (this.activeSpreadDrag) {
+      const sd = this.activeSpreadDrag;
+      this.restoreBoneQuats(sd.charId, new Map([...sd.baseBoneQuats, ...sd.oppBaseBoneQuats]));
       this.activeSpreadDrag = null;
       this.orbitControls.enabled = true;
       dom.releasePointerCapture?.(e.pointerId);
+      dom.style.cursor = 'default';
     }
     if (e.pointerType === 'touch') {
       this.touchPointers.delete(e.pointerId);
@@ -4583,6 +4628,8 @@ export class SceneManager {
   public syncHandlesForRuntime(rt: CharacterRuntime): void {
     const st = useStudioStore.getState();
     const char = st.characters.find((c) => c.id === rt.id);
+    // Every solver and pose action ends here, so locked parts are restored before handles are placed.
+    holdLockedParts(rt, char);
     const visible = char ? char.visible : true;
     const locked = Boolean(char?.locked);
     const handlesVisible = visible && !locked;
@@ -5575,7 +5622,8 @@ export class SceneManager {
     if (sel.kind === 'bone') {
       const rt = this.characterRuntimes.get(sel.characterId);
       const bone = rt?.bonesByName.get(sel.boneName);
-      if (bone && rt && (showAnyHandles || this.contextualFreeRotate)) {
+      const locked = isPartLocked(st.characters.find((c) => c.id === sel.characterId), sel.boneName);
+      if (bone && rt && !locked && (showAnyHandles || this.contextualFreeRotate)) {
         rt.rootGroup.updateMatrixWorld(true);
         const slot = rt.humanoidRig.boneToSlot.get(bone.name);
         const canMoveBone =
@@ -6689,6 +6737,34 @@ export class SceneManager {
     }
   }
 
+  private markSelectedFingerHandCustom(): void {
+    const st = useStudioStore.getState();
+    const sel = st.selection;
+    if (sel?.kind !== 'bone') return;
+    const slot = this.characterRuntimes.get(sel.characterId)?.humanoidRig.boneToSlot.get(sel.boneName);
+    const match = slot?.match(/^(Left|Right)Hand(Thumb|Index|Middle|Ring|Pinky)/);
+    if (!match) return;
+    const side: HandSide = match[1] === 'Left' ? 'left' : 'right';
+    st.markHandsCustomDriven(sel.characterId, st.mirrorMode ? ['left', 'right'] : [side]);
+  }
+
+  /** Saves the bone's current rotation as the value to hold, then locks it (or unlocks it). */
+  public togglePartLock(charId: string, boneName: string): void {
+    const st = useStudioStore.getState();
+    const char = st.characters.find((c) => c.id === charId);
+    const bone = this.characterRuntimes.get(charId)?.bonesByName.get(boneName);
+    if (!char || !bone) return;
+    if (!isPartLocked(char, boneName)) {
+      const q = bone.quaternion;
+      st.updateCharacter(charId, {
+        boneRotations: { ...char.boneRotations, [boneName]: [q.x, q.y, q.z, q.w] },
+      });
+    }
+    st.toggleCharacterPartLock(charId, boneName);
+    this.syncSelectionGizmo();
+    this.requestRender();
+  }
+
   private commitActiveDragToStore(): void {
     const st = useStudioStore.getState();
     const drag = this.activeDragIK;
@@ -7111,6 +7187,23 @@ export class SceneManager {
       THREE.MathUtils.clamp(dist, 2.2, 5.5)
     );
     this.animateCameraTo(position, t, st.camera.fov, 0);
+  }
+
+  /** Steps the camera around its target; positive polar moves it lower. */
+  public orbitView(azimuthDeg: number, polarDeg: number): void {
+    const st = useStudioStore.getState();
+    const target = this.orbitControls.target.clone();
+    const orbit = new THREE.Spherical().setFromVector3(
+      this.activeCamera.position.clone().sub(target)
+    );
+    orbit.theta += THREE.MathUtils.degToRad(azimuthDeg);
+    orbit.phi = THREE.MathUtils.clamp(
+      orbit.phi + THREE.MathUtils.degToRad(polarDeg),
+      0.01,
+      Math.PI - 0.01
+    );
+    const position = new THREE.Vector3().setFromSpherical(orbit).add(target);
+    this.animateCameraTo(position, target, st.camera.fov, st.camera.roll);
   }
 
   public focusOnSelection(): void {
@@ -8010,12 +8103,13 @@ export class SceneManager {
     this.requestRender();
   }
 
-  public syncCharacterHand(charId: string, side: 'left' | 'right'): void {
+  public syncCharacterHand(charId: string, side: 'left' | 'right', finger?: FingerName): void {
     const st = useStudioStore.getState();
     const char = st.characters.find((c) => c.id === charId);
     const rt = this.characterRuntimes.get(charId);
     if (!char || !rt) return;
-    applyHandPoseToSkeleton(rt, side, char.hands[side]);
+    if (finger) applySingleFingerPose(rt, side, char.hands[side], finger);
+    else applyHandPoseToSkeleton(rt, side, char.hands[side]);
     rt.boundsDirty = true;
     this.syncHandlesForRuntime(rt);
     this.markShadowDirty();
@@ -8166,6 +8260,13 @@ export class SceneManager {
       }
     };
     window.setTimeout(poll, 5);
+  }
+
+  private holdAllLockedParts(): void {
+    for (const char of useStudioStore.getState().characters) {
+      const rt = this.characterRuntimes.get(char.id);
+      if (rt) holdLockedParts(rt, char);
+    }
   }
 
   private stepAndRender(): void {
@@ -8414,6 +8515,8 @@ export class SceneManager {
     if (Math.abs(rollDeg) > 0.01) {
       this.activeCamera.rotateZ(THREE.MathUtils.degToRad(rollDeg));
     }
+
+    this.holdAllLockedParts();
 
     // Only update shadow maps when scene geometry, pose, or lights actually changed
     if (this.shadowDirty && this.renderer.shadowMap.enabled) {

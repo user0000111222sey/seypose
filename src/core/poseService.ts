@@ -119,6 +119,27 @@ export function applyHandPoseToSkeleton(
 }
 
 /**
+ * Applies the hand state to one finger only, leaving the others as posed.
+ */
+export function applySingleFingerPose(
+  runtime: CharacterRuntime,
+  side: HandSide,
+  handState: HandPoseState,
+  finger: FingerName
+): void {
+  const prefix = side === 'left' ? 'LeftHand' : 'RightHand';
+  const cap = finger[0].toUpperCase() + finger.slice(1);
+  const keep: [THREE.Object3D, THREE.Quaternion][] = [];
+  for (const [slot, bone] of Object.entries(runtime.humanoidRig.slots)) {
+    if (bone && slot.startsWith(prefix) && slot !== prefix && !slot.startsWith(prefix + cap)) {
+      keep.push([bone, bone.quaternion.clone()]);
+    }
+  }
+  applyHandPoseToSkeleton(runtime, side, handState);
+  for (const [bone, q] of keep) bone.quaternion.copy(q);
+}
+
+/**
  * Resets a character's bones to T-pose, A-pose, or original rest pose.
  */
 export function resetCharacterPose(
