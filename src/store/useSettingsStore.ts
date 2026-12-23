@@ -6,7 +6,8 @@ export type SettingsCategory =
   | 'viewport'
   | 'posing'
   | 'startup'
-  | 'shortcuts';
+  | 'shortcuts'
+  | 'about';
 
 export interface AppSettings {
   // Appearance (live CSS custom properties)

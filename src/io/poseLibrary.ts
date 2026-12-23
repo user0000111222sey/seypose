@@ -1,3 +1,4 @@
+import { resolveAssetUrl } from './assetUrl';
 import type { CharacterRuntime, PoseJSONV1 } from '../core/types';
 import { applyPoseJSONToRuntime } from '../core/poseService';
 
@@ -32,7 +33,7 @@ export class PoseLibrary {
 
   public async loadManifest(manifestUrl = '/assets/poses/manifest.json'): Promise<PoseLibraryEntry[]> {
     try {
-      const res = await fetch(manifestUrl);
+      const res = await fetch(resolveAssetUrl(manifestUrl));
       if (!res.ok) return [];
       const ct = res.headers.get('content-type') || '';
       if (!ct.includes('application/json')) return [];
@@ -46,7 +47,7 @@ export class PoseLibrary {
 
   public async fetchPose(url: string): Promise<PoseJSONV1 | null> {
     try {
-      const res = await fetch(url);
+      const res = await fetch(resolveAssetUrl(url));
       if (!res.ok) return null;
       const json = (await res.json()) as PoseJSONV1;
       if (json?.schema !== 'figurestudio.pose') return null;
@@ -65,7 +66,7 @@ export async function loadPropsManifest(
   manifestUrl = '/assets/props/manifest.json'
 ): Promise<PropAssetEntry[]> {
   try {
-    const res = await fetch(manifestUrl);
+    const res = await fetch(resolveAssetUrl(manifestUrl));
     if (!res.ok) return [];
     const ct = res.headers.get('content-type') || '';
     if (!ct.includes('application/json')) return [];

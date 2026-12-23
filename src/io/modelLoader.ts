@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { resolveAssetUrl } from './assetUrl';
+import { externalGltfFiles } from './gltfExternal';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
@@ -229,7 +231,7 @@ function createGLTFLoader(): GLTFLoader {
   const loader = new GLTFLoader();
   try {
     const dracoLoader = new DRACOLoader();
-    dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.6/');
+    // No decoder path: three's own copy is bundled with the app, so this works offline.
     loader.setDRACOLoader(dracoLoader);
   } catch {
     // Draco optional
@@ -259,7 +261,7 @@ async function fetchAssetBuffer(
 ): Promise<ArrayBuffer | null> {
   for (const url of urls) {
     try {
-      const response = await fetch(url, { credentials: 'same-origin' });
+      const response = await fetch(resolveAssetUrl(url), { credentials: 'same-origin' });
       if (!response.ok) {
         console.warn(`[FigureStudio] Asset fetch ${url} returned HTTP ${response.status}`);
         continue;
@@ -437,6 +439,15 @@ export async function loadModelFromBuffer(
   const ext = fileName.split('.').pop()?.toLowerCase() ?? '';
   const baseName = fileName.replace(/\.[^/.]+$/, '');
   const clonedBuffer = buffer.slice(0);
+
+  if (ext === 'gltf') {
+    const missing = externalGltfFiles(new TextDecoder().decode(buffer));
+    if (missing.length > 0) {
+      throw new Error(
+        `"${fileName}" needs other files (${missing.slice(0, 3).join(', ')}). Import a single .glb, or a .gltf with everything embedded.`
+      );
+    }
+  }
 
   if (ext === 'glb' || ext === 'gltf' || ext === 'vrm') {
     const loader = createGLTFLoader();
